@@ -1,10 +1,11 @@
-import type { AnyAgentTool, OpenClawConfig, OpenClawPluginApi, OpenClawPluginToolContext, PluginCommandContext } from "openclaw/plugin-sdk/core";
+import type { AnyAgentTool, OpenClawConfig, OpenClawPluginApi, OpenClawPluginService, OpenClawPluginToolContext, PluginCommandContext } from "openclaw/plugin-sdk/core";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import { resolveAgentDir } from "openclaw/plugin-sdk/agent-scope-runtime";
+import { listAgentIds, resolveAgentDir } from "openclaw/plugin-sdk/agent-scope-runtime";
 import { getSessionEntry, type SessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
 import { ensureAuthProfileStore, listProfilesForProvider } from "openclaw/plugin-sdk/provider-auth";
 import { resolveApiKeyForProvider } from "openclaw/plugin-sdk/agent-runtime";
 import { registerQuotaNotice } from "./quota-notice.js";
+import { alertStore, createBalanceAlert, sendDirect, startLoop } from "./balance-alert.js";
 import { apiRoot, BalanceError, parseConfig, PLUGIN_ID, publicError, type PluginConfig } from "./config.js";
 import { formatSnapshot, NewApiClient, type Credential } from "./client.js";
 import { assertAccess, type Identity } from "./policy.js";
@@ -46,13 +47,53 @@ export function selectProvider(input: {
 
 const sdk = { getSessionEntry, resolveAgentDir, ensureAuthProfileStore, listProfilesForProvider, resolveApiKeyForProvider };
 
-export function createHandlers(api: OpenClawPluginApi, fetcher: typeof fetch = fetch, host: typeof sdk = sdk) {
+export function createHandlers(api: OpenClawPluginApi, fetcher: typeof fetch = fetch, host: typeof sdk = sdk,
+  send: typeof sendDirect = (config, recipient, text, signal) => sendDirect(config, recipient, text, signal)) {
   const initial = parseConfig(api.pluginConfig);
   const client = new NewApiClient(initial, fetcher);
   const pluginConfig = (config: OpenClawConfig) =>
     parseConfig(config.plugins?.entries?.[PLUGIN_ID]?.config ?? api.pluginConfig);
 
-  async function run(invocation: Invocation, mode: "balance" | "usage", signal?: AbortSignal, period?: Period) {
+  /** The credential an agent uses now. entry: its session's own choice, if any. */
+  async function resolveCredential(input: { config: OpenClawConfig; settings: PluginConfig; agentId: string; agentDir?: string;
+    entry?: SessionEntry; activeProvider?: string; activeModel?: string;
+    resolveKey?: Invocation["resolveKey"]; signal?: AbortSignal }): Promise<Credential> {
+    const { config, settings, agentId, entry, signal } = input;
+    const defaultModel = api.runtime.modelConfig.resolveDefaultModelForAgent({ cfg: config, agentId });
+    const provider = selectProvider({ config: settings, activeProvider: input.activeProvider,
+      sessionProvider: entry?.providerOverride, defaultProvider: defaultModel.provider, providerConfigs: config.models?.providers });
+    const providerConfig = config.models?.providers?.[provider];
+    if (!providerConfig?.baseUrl) throw new BalanceError("CONFIG", "供应商没有明确的 API 地址，无法查询。");
+    apiRoot(providerConfig.baseUrl);
+    const agentDir = input.agentDir ?? host.resolveAgentDir(config, agentId);
+    const store = host.ensureAuthProfileStore(agentDir, { config, readOnly: true });
+    const profiles = host.listProfilesForProvider(store, provider);
+    const profileId = entry?.authProfileOverride && profiles.includes(entry.authProfileOverride)
+      ? entry.authProfileOverride : undefined;
+    if (profiles.length > 1 && !profileId) {
+      throw new BalanceError("AMBIGUOUS_KEY", "当前供应商配置了多个凭据，无法唯一确定计费账号；请先在 OpenClaw 中明确选择凭据。");
+    }
+    let apiKey: string | undefined;
+    try {
+      if (input.resolveKey && !profileId) apiKey = await input.resolveKey(provider);
+      if (!apiKey) {
+        const auth = await host.resolveApiKeyForProvider({ provider, cfg: config, agentDir, store,
+          ...(profileId ? { profileId, lockedProfile: true } : {}),
+          modelId: input.activeModel ?? entry?.modelOverride ?? defaultModel.model,
+          modelBaseUrl: providerConfig.baseUrl, modelApi: providerConfig.api, signal });
+        apiKey = auth.apiKey;
+      }
+    } catch { throw new BalanceError("CREDENTIAL", "无法读取该 Agent 的现有凭据，请检查 OpenClaw 凭据配置；无需向模型发送 Key。"); }
+    if (!apiKey || !/^sk-[A-Za-z0-9_-]+$/.test(apiKey)) {
+      throw new BalanceError("CREDENTIAL", "未找到可用的模型凭据，请联系管理员检查配置；无需发送 Key。");
+    }
+    return { provider, baseUrl: providerConfig.baseUrl, apiKey,
+      accountBilling: settings.platforms[apiRoot(providerConfig.baseUrl)]?.billingScope === "account" ||
+        (!Object.hasOwn(settings.platforms, apiRoot(providerConfig.baseUrl)) && settings.providers[provider]?.accountBilling === true) };
+  }
+
+  /** Who is asking, checked against the current config. */
+  function authorize(invocation: Invocation) {
     const { config, agentId, sessionKey } = invocation;
     if (!agentId) throw new BalanceError("AGENT", "无法确认当前会话所属 Agent，请从该 Agent 的私聊发起查询。");
     // Read one host-selected session through the supported read-only SDK; never scan other sessions.
@@ -64,56 +105,71 @@ export function createHandlers(api: OpenClawPluginApi, fetcher: typeof fetch = f
     const settings = pluginConfig(config);
     const identity = { ...invocation.identity, agentId, sessionKey, chatType: entry?.chatType };
     const owners = config.commands?.ownerAllowFrom?.filter((id): id is string => typeof id === "string") ?? [];
+    const recheck = () => { invocation.assertCurrent?.(); assertAccess(identity, pluginConfig(config), owners); };
     assertAccess(identity, settings, owners);
     invocation.assertCurrent?.();
-    const defaultModel = api.runtime.modelConfig.resolveDefaultModelForAgent({ cfg: config, agentId });
-    const provider = selectProvider({ config: settings, activeProvider: invocation.activeProvider,
-      sessionProvider: entry?.providerOverride, defaultProvider: defaultModel.provider, providerConfigs: config.models?.providers });
-    const providerConfig = config.models?.providers?.[provider];
-    if (!providerConfig?.baseUrl) throw new BalanceError("CONFIG", "供应商没有明确的 API 地址，无法查询。");
-    apiRoot(providerConfig.baseUrl);
-    const agentDir = invocation.agentDir ?? host.resolveAgentDir(config, agentId);
-    const store = host.ensureAuthProfileStore(agentDir, { config, readOnly: true });
-    const profiles = host.listProfilesForProvider(store, provider);
-    const profileId = entry?.authProfileOverride && profiles.includes(entry.authProfileOverride)
-      ? entry.authProfileOverride : undefined;
-    if (profiles.length > 1 && !profileId) {
-      throw new BalanceError("AMBIGUOUS_KEY", "当前供应商配置了多个凭据，无法唯一确定计费账号；请先在 OpenClaw 中明确选择凭据。");
-    }
-    let apiKey: string | undefined;
-    try {
-      if (invocation.resolveKey && !profileId) apiKey = await invocation.resolveKey(provider);
-      if (!apiKey) {
-        const auth = await host.resolveApiKeyForProvider({ provider, cfg: config, agentDir, store,
-          ...(profileId ? { profileId, lockedProfile: true } : {}),
-          modelId: invocation.activeModel ?? entry?.modelOverride ?? defaultModel.model,
-          modelBaseUrl: providerConfig.baseUrl, modelApi: providerConfig.api, signal });
-        apiKey = auth.apiKey;
-      }
-    } catch { throw new BalanceError("CREDENTIAL", "无法读取该 Agent 的现有凭据，请检查 OpenClaw 凭据配置；无需向模型发送 Key。"); }
-    if (!apiKey || !/^sk-[A-Za-z0-9_-]+$/.test(apiKey)) {
-      throw new BalanceError("CREDENTIAL", "未找到可用的模型凭据，请联系管理员检查配置；无需发送 Key。");
-    }
-    const credential: Credential = { provider, baseUrl: providerConfig.baseUrl, apiKey,
-      accountBilling: settings.platforms[apiRoot(providerConfig.baseUrl)]?.billingScope === "account" ||
-        (!Object.hasOwn(settings.platforms, apiRoot(providerConfig.baseUrl)) && settings.providers[provider]?.accountBilling === true) };
+    return { agentId, entry, settings, recheck };
+  }
+
+  async function run(invocation: Invocation, mode: "balance" | "usage", signal?: AbortSignal, period?: Period) {
+    const { agentId, entry, settings, recheck } = authorize(invocation);
+    const credential = await resolveCredential({ config: invocation.config, settings, agentId, entry, signal,
+      agentDir: invocation.agentDir, activeProvider: invocation.activeProvider, activeModel: invocation.activeModel,
+      resolveKey: invocation.resolveKey });
     const result = await client.query(credential, mode, signal, period);
     signal?.throwIfAborted();
-    invocation.assertCurrent?.();
     // Re-check the invocation's host policy before disclosing cached or fetched data.
-    assertAccess(identity, pluginConfig(config), owners);
+    recheck();
     return result;
   }
+
+  /** Sends a sample to the configured recipients, so delivery is proven before it is needed. */
+  async function testAlert(invocation: Invocation): Promise<string> {
+    const { settings } = authorize(invocation);
+    const { enabled, recipients, threshold } = settings.balanceAlert;
+    if (!recipients.length) throw new BalanceError("CONFIG", "还没有配置余额提醒的接收人。");
+    const lines = ["余额提醒测试"];
+    for (const [index, recipient] of recipients.entries()) {
+      const outcome = await send(invocation.config, recipient,
+        `【测试】这是一条余额提醒测试消息，不代表余额不足。剩余低于 ${threshold} 或用完时，会在这里提醒你。`);
+      lines.push(`接收人 ${index + 1}（${recipient.channel}）：${outcome === "sent" ? "已发送" : outcome === "queued" ? "未确认送达，请检查是否收到" : "发送失败，请检查渠道和接收地址"}`);
+    }
+    if (!enabled) lines.push("提示：余额提醒还没有开启。");
+    return lines.join("\n");
+  }
+
+  const currentConfig = () => (api.runtime?.config?.current?.() ?? api.config) as OpenClawConfig;
+  const alertService: OpenClawPluginService = {
+    id: "balance-alert",
+    async start(ctx) {
+      // A replaced or restarted service must not leave a second loop behind.
+      await stopLoop?.();
+      const settings = () => pluginConfig(currentConfig());
+      const warn = (message: string) => ctx.logger.warn(`[${PLUGIN_ID}] ${message}`);
+      const alert = createBalanceAlert({
+        config: currentConfig, settings: pluginConfig,
+        agents: config => pluginConfig(config).balanceAlert.agentIds ?? listAgentIds(config),
+        credential: (config, agentId, signal) => resolveCredential({ config, settings: pluginConfig(config), agentId, signal }),
+        query: (credential, signal) => client.query(credential, "balance", signal),
+        send, warn, ...alertStore(ctx.stateDir),
+      });
+      stopLoop = startLoop(alert.check, () => { try { return settings().balanceAlert.checkMinutes; } catch { return 10; } }, warn);
+    },
+    async stop() { await stopLoop?.(); stopLoop = undefined; },
+  };
+  let stopLoop: (() => Promise<void>) | undefined;
 
   const command = async (ctx: PluginCommandContext) => {
     const args = (ctx.args ?? "").trim();
     try {
-      const query = parseCommand(args);
-      const result = await run({ config: ctx.config, agentId: ctx.agentId ?? ctx.sessionTarget?.agentId,
+      const invocation: Invocation = { config: ctx.config, agentId: ctx.agentId ?? ctx.sessionTarget?.agentId,
         sessionKey: ctx.sessionKey, storePath: ctx.sessionTarget?.storePath,
         identity: { channel: ctx.channelId ?? ctx.channel, senderId: ctx.senderId,
           gatewayClientScopes: ctx.gatewayClientScopes, isAuthorizedSender: ctx.isAuthorizedSender },
-        assertCurrent: ctx.assertOwnerCurrent }, query.mode, undefined, query.period);
+        assertCurrent: ctx.assertOwnerCurrent };
+      if (["test-alert", "测试提醒"].includes(args)) return { text: await testAlert(invocation) };
+      const query = parseCommand(args);
+      const result = await run(invocation, query.mode, undefined, query.period);
       return { text: formatSnapshot(result) };
     } catch (error) { return { text: errorText(error) }; }
   };
@@ -152,7 +208,7 @@ export function createHandlers(api: OpenClawPluginApi, fetcher: typeof fetch = f
       },
     }));
   };
-  return { command, tools };
+  return { command, tools, alertService };
 }
 
 export default definePluginEntry({
@@ -163,7 +219,8 @@ export default definePluginEntry({
   register(api: OpenClawPluginApi) {
     const handlers = createHandlers(api);
     registerQuotaNotice(api);
-    api.registerCommand({ name: "balance", description: "查余额；today 今日消费；month 本月消费；usage 查记录或日期（仅授权私聊）",
+    if (parseConfig(api.pluginConfig).balanceAlert.enabled) api.registerService(handlers.alertService);
+    api.registerCommand({ name: "balance", description: "查余额；today 今日消费；month 本月消费；usage 查记录或日期；test-alert 测试余额提醒（仅授权私聊）",
       acceptsArgs: true, requireAuth: true, handler: handlers.command });
     api.registerTool(handlers.tools, { names: ["newapi_balance", "newapi_usage"] });
   },

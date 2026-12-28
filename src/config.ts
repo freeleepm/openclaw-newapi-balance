@@ -5,6 +5,7 @@ export interface Member {
   senderId: string;
   agentIds?: string[];
 }
+export interface AlertRecipient { channel: string; to: string; accountId?: string }
 export interface PluginConfig {
   platforms: Record<string, { billingScope: "account" | "token" }>;
   providers: Record<string, { accountBilling: boolean }>;
@@ -12,6 +13,7 @@ export interface PluginConfig {
   cacheSeconds: number;
   timeoutMs: number;
   quotaNotice: { enabled: boolean; message: string };
+  balanceAlert: { enabled: boolean; threshold: number; checkMinutes: number; recipients: AlertRecipient[]; agentIds?: string[] };
 }
 
 export class BalanceError extends Error {
@@ -65,8 +67,37 @@ export function parseConfig(raw: unknown): PluginConfig {
   if (typeof message !== "string" || !message.trim() || message.length > 300 || /sk-[A-Za-z0-9_-]+/.test(message)) {
     throw new BalanceError("CONFIG", "积分不足提示文案无效。");
   }
-  return { platforms, providers, allowedSenders, quotaNotice: { enabled: notice.enabled === true, message: message.trim() }, cacheSeconds: bounded(value.cacheSeconds, 60, 10, 300),
+  return { platforms, providers, allowedSenders, balanceAlert: parseAlert(value.balanceAlert), quotaNotice: { enabled: notice.enabled === true, message: message.trim() }, cacheSeconds: bounded(value.cacheSeconds, 60, 10, 300),
     timeoutMs: bounded(value.timeoutMs, 8000, 1000, 15000) };
+}
+
+function parseAlert(raw: unknown): PluginConfig["balanceAlert"] {
+  const value = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const fail = (message: string): never => { throw new BalanceError("CONFIG", message); };
+  const text = (v: unknown): v is string => typeof v === "string" && !!v.trim() && !v.includes("*");
+  const threshold = value.threshold ?? 5, checkMinutes = value.checkMinutes ?? 10;
+  if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0) return fail("余额提醒金额必须大于 0。");
+  if (typeof checkMinutes !== "number" || !Number.isInteger(checkMinutes) || checkMinutes < 5 || checkMinutes > 1440) {
+    return fail("余额提醒的检查间隔应为 5 到 1440 分钟。");
+  }
+  const recipients: AlertRecipient[] = [];
+  if (value.recipients !== undefined && !Array.isArray(value.recipients)) return fail("余额提醒接收人配置无效。");
+  for (const item of (value.recipients ?? []) as Record<string, unknown>[]) {
+    if (!item || !text(item.channel) || !text(item.to) || (item.accountId !== undefined && !text(item.accountId))) {
+      return fail("余额提醒接收人必须指定渠道和接收地址，不支持通配符。");
+    }
+    const to = item.to.trim();
+    // Balances are private: refuse the group addresses that can be recognized.
+    if (/^(?:[a-z]+:)?(?:group|chat|channel|room):|^(?:[a-z]+:)?(?:oc_|-\d)|@(?:g\.us|chatroom)$/i.test(to)) {
+      return fail("余额提醒只能发给个人私聊，不能发到群。");
+    }
+    const recipient = { channel: item.channel.trim(), to, ...(text(item.accountId) ? { accountId: item.accountId.trim() } : {}) };
+    if (!recipients.some(r => r.channel === recipient.channel && r.to === to && r.accountId === recipient.accountId)) recipients.push(recipient);
+  }
+  if (value.agentIds !== undefined && (!Array.isArray(value.agentIds) || !value.agentIds.every(text))) return fail("余额提醒的助手范围配置无效。");
+  if (value.enabled === true && !recipients.length) return fail("开启余额提醒时至少要配置一位接收人。");
+  return { enabled: value.enabled === true, threshold, checkMinutes, recipients,
+    ...(value.agentIds !== undefined ? { agentIds: value.agentIds as string[] } : {}) };
 }
 
 export function apiRoot(baseUrl: string): string {

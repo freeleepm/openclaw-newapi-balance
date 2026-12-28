@@ -34,7 +34,7 @@ export function resolvePeriod(params: UsageParams, now = Date.now()): Period | u
   if (endDate > today) throw new BalanceError("ARGUMENTS", "只能查询今天或之前的日期。");
   return { start, end: Math.min(end, now), startDate, endDate };
 }
-export const COMMAND_HELP = "用法：\n/balance — 查余额\n/balance usage — 最近10条\n/balance today — 今日消费\n/balance yesterday — 昨日消费\n/balance month — 本月消费\n/balance usage 2026-10-01 2026-10-08 — 按日期查询\n日期均按北京时间，包含起止日期。";
+export const COMMAND_HELP = "用法：\n/balance — 查余额\n/balance usage — 最近10条\n/balance today — 今日消费\n/balance yesterday — 昨日消费\n/balance month — 本月消费\n/balance usage 2026-10-01 2026-10-08 — 按日期查询\n/balance test-alert — 发送余额提醒测试\n日期均按北京时间，包含起止日期。";
 export function parseCommand(args: string, now = Date.now()): { mode: "balance" | "usage"; period?: Period } {
   if (!args.trim()) return { mode: "balance" };
   const parts = args.trim().split(/\s+/);

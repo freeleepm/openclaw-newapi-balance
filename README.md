@@ -2,9 +2,45 @@
 
 独立的 OpenClaw 原生插件，自动复用当前 Agent 的模型 Key，调用 new-api 现有只读接口。**不修改 new-api、不参与充值或扣费、不直接访问 new-api 数据库、不另起 HTTP 服务。**
 
-版本：`0.4.0` · 作者：[freeleepm](https://github.com/freeleepm) · [MIT 许可证](LICENSE)。
+版本：`0.5.0` · 作者：[freeleepm](https://github.com/freeleepm) · [MIT 许可证](LICENSE)。
 
 这是第三方插件，非 OpenClaw 或 new-api 官方项目。项目地址：[freeleepm/openclaw-newapi-balance](https://github.com/freeleepm/openclaw-newapi-balance)。
+
+## 0.5.0：余额不足主动提醒
+
+默认关闭。开启后插件定时查询余额，**低于设定金额时私聊提醒一次，用完时再提醒一次**。消息由插件直接从聊天渠道发出，不调用模型，所以余额为 0 时也能发送。把下面的内容合并到插件的 `config`：
+
+```json
+{
+  "balanceAlert": {
+    "enabled": true,
+    "threshold": 5,
+    "checkMinutes": 10,
+    "recipients": [
+      { "channel": "feishu", "to": "user:YOUR_FEISHU_OPEN_ID" }
+    ]
+  }
+}
+```
+
+| 配置 | 说明 |
+|---|---|
+| `threshold` | 低于多少时提醒，默认 5。单位与平台显示单位一致：人民币平台为元，美元平台为美元，积分平台为积分 |
+| `checkMinutes` | 检查间隔，5 到 1440 分钟，默认 10 |
+| `recipients` | 接收人，与 `allowedSenders`（谁能查余额）分开配置。`to` 是该渠道的私聊地址；同一渠道有多个机器人账号时再填 `accountId`。能识别出的群地址会被拒绝 |
+| `agentIds` | 可选，只检查这些助手；省略时检查全部 |
+
+配置后**先由有查询权限的成员在私聊发送 `/balance test-alert`**，确认接收人真的收到。有些渠道不允许机器人主动发消息，或只允许在对方最近发过消息后发送，这时应换一个渠道接收。
+
+- 每一档只提醒一次，重启后不重复。余额回升到设定金额的 1.2 倍以上后重新计算，避免在界线附近反复提醒。
+- 共用同一个 Key 的助手只查一次、只提醒一次；同一账户的不同 Key 余额一致时合并为一条。
+- Key 自身的剩余额度比账户余额更少时，按 Key 额度判断。
+- 查询失败、限流或无法确认余额时不提醒，只写日志，不会当成余额为 0。
+- 没有送达的接收人会在之后的检查中重试；消息可能仍在 OpenClaw 发送队列中时，一小时后才重试。
+- 检查的是每个助手**默认模型**所用的 Key，不包括会话中临时切换的模型和备用模型。
+- 需要 `billingScope: "account"`，或 Key 自身设有额度；否则无法判断余额，日志会说明。
+- Key 自身额度用尽后，平台可能直接拒绝查询，此时只有“余额不足”提醒，不会有“已用完”提醒。
+- 提醒状态保存在 OpenClaw 状态目录的 `openclaw-newapi-balance/balance-alert.json`，不含 Key、接收人地址和余额。
 
 ## 0.4.0：同一平台统一设置
 
@@ -22,7 +58,7 @@
 
 平台配置只共享**查询口径**，不共享 Key：每个 Agent 仍通过自己的当前会话及凭据解析查询。未知平台不会自动获准查询。`billingScope: "token"` 表示只能显示 Key 信息，不将其误报为账户余额。管理员需确认 new-api 的实际设置；本插件不修改 new-api，平台改动口径后需同步更新配置。
 
-本次保留 0.3.0 的积分不足提示、成员名单和群聊限制。升级只作用于安装插件的实例，不会自动同步其他机器。安装包文件名为 `openclaw-newapi-balance-0.4.0.tgz`。
+本次保留 0.3.0 的积分不足提示、成员名单和群聊限制。升级只作用于安装插件的实例，不会自动同步其他机器。安装包文件名为 `openclaw-newapi-balance-0.5.0.tgz`。
 
 ## 使用效果
 
@@ -52,6 +88,7 @@
 | `/balance last7days` | 含今天在内的近7个自然日 |
 | `/balance usage 2026-10-01` | 指定一天 |
 | `/balance usage 2026-10-01 2026-10-08` | 指定日期范围，包含起止日 |
+| `/balance test-alert` | 给已配置的接收人发一条余额提醒测试 |
 
 所有日期按北京时间。也可在已授权私聊中说“查询我的余额”“查本月消费”，由 Agent 调用查询工具；自然语言方式需要模型运行，可能产生模型费用，**直接 `/balance` 命令不调用模型**。
 
@@ -96,7 +133,7 @@ cd openclaw-newapi-balance
 npm ci --ignore-scripts
 npm test
 npm pack
-openclaw plugins install ./openclaw-newapi-balance-0.4.0.tgz --force --accept-capabilities
+openclaw plugins install ./openclaw-newapi-balance-0.5.0.tgz --force --accept-capabilities
 ```
 
 ### 2. 合并授权配置
@@ -137,7 +174,7 @@ openclaw plugins install ./openclaw-newapi-balance-0.4.0.tgz --force --accept-ca
 
 ### 从旧配置升级
 
-1. 备份原插件与 OpenClaw 配置，安装0.4.0包。
+1. 备份原插件与 OpenClaw 配置，安装0.5.0包。
 2. 在原插件 `config` 中合并 `platforms`，保留 `allowedSenders`、缓存参数及已有 `quotaNotice`，不要用示例覆盖整个配置。
 3. 平台匹配时，`billingScope` 优先于旧 `providers.<供应商>.accountBilling`。没有平台匹配时，仍兼容旧配置；新配置不需要逐个填写 `accountBilling`。
 4. 每个独立 OpenClaw 实例都需要安装和配置；不会自动同步其他机器。按下面的方法验证每个需要查询的 Agent。
@@ -204,7 +241,7 @@ openclaw plugins list
 
 - 默认缓存 60 秒，同一凭据并发查询合并，缓存按 API 地址、供应商、完整 Key 摘要、查询模式和日期范围隔离。更新时间保留实际采样时间，缓存结果不伪装为即时数据。
 - 不展示 Key 字符或短摘要标识。最多保存 128 份内存快照，进程退出即失效。
-- 429 按服务器 `Retry-After` 等待，同一平台的其他 Key 也暂停，避免共享 IP 限流下反复冲击。没有后台轮询。
+- 429 按服务器 `Retry-After` 等待，同一平台的其他 Key 也暂停，避免共享 IP 限流下反复冲击。只有开启 `balanceAlert` 后才会定时查询余额。
 - 缓存未过期时不会再次认证；Key 撤销最多可能有缓存 TTL 的显示延迟。遇到刷新限流，只允许返回五分钟以内且标注旧时间的缓存。
 - 上游原始错误、IP、提示词和日志扩展字段不返回给模型。查询失败不显示成余额为零。
 - 插件是本地可信代码，不能防御能修改 OpenClaw 配置或读取其凭据的服务器管理员。

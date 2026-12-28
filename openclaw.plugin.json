@@ -1,8 +1,8 @@
 {
   "id": "openclaw-newapi-balance",
   "name": "余额与消费查询",
-  "version": "0.4.0",
-  "description": "自动复用 Agent 凭据，只读查询余额、近期记录和指定日期可查消费。",
+  "version": "0.5.0",
+  "description": "自动复用 Agent 凭据，只读查询余额、近期记录和指定日期可查消费；余额不足或用完时主动提醒。",
   "categories": [
     "integrations"
   ],
@@ -88,6 +88,68 @@
         "minimum": 1000,
         "maximum": 15000,
         "default": 8000
+      },
+      "balanceAlert": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "定时查询余额，偏低和用完时各主动私聊提醒一次，不调用模型。",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "threshold": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 5,
+            "description": "低于此金额时提醒，单位与平台显示单位一致（人民币平台为元）。"
+          },
+          "checkMinutes": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 1440,
+            "default": 10
+          },
+          "recipients": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "channel",
+                "to"
+              ],
+              "properties": {
+                "channel": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[^*]+$"
+                },
+                "to": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[^*]+$",
+                  "description": "接收人的私聊地址，格式由渠道决定；不能是群。"
+                },
+                "accountId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[^*]+$"
+                }
+              }
+            }
+          },
+          "agentIds": {
+            "type": "array",
+            "description": "只检查这些助手；省略时检查全部。",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^*]+$"
+            }
+          }
+        }
       },
       "quotaNotice": {
         "type": "object",
